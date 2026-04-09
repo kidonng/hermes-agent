@@ -269,6 +269,8 @@ class HindsightMemoryProvider(MemoryProvider):
         self._prefetch_thread = None
         self._sync_thread = None
         self._session_id = ""
+        self._parent_session_id = ""
+        self._document_id = ""
 
         # Tags
         self._tags: list[str] | None = None
@@ -539,6 +541,14 @@ class HindsightMemoryProvider(MemoryProvider):
 
     def initialize(self, session_id: str, **kwargs) -> None:
         self._session_id = str(session_id or "").strip()
+        self._parent_session_id = str(kwargs.get("parent_session_id") or "").strip()
+
+        # Scope document_id to the current process lifecycle so resuming the
+        # same session does not overwrite previously retained content.
+        start_ts = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+        self._document_id = (
+            f"{self._session_id}-{start_ts}" if self._session_id else start_ts
+        )
 
         # Check client version and auto-upgrade if needed
         try:
@@ -906,25 +916,36 @@ class HindsightMemoryProvider(MemoryProvider):
                      len(self._session_turns), sum(len(t) for t in self._session_turns))
         content = "[" + ",".join(self._session_turns) + "]"
 
+        # Build tags: user-configured tags + session lineage tags
+        item_tags = list(self._tags) if self._tags else []
+        if self._session_id:
+            item_tags.append(f"session:{self._session_id}")
+        if self._parent_session_id:
+            item_tags.append(f"parent:{self._parent_session_id}")
+
         def _sync():
             try:
                 client = self._get_client()
                 item = self._build_retain_kwargs(
                     content,
                     context=self._retain_context,
+                    document_id=self._document_id,
                     metadata=self._build_metadata(
                         message_count=len(self._session_turns) * 2,
                         turn_index=self._turn_index,
                     ),
+                    tags=item_tags,
+                    retain_async=self._retain_async,
                 )
                 item.pop("bank_id", None)
                 item.pop("retain_async", None)
-                logger.debug("Hindsight retain: bank=%s, doc=%s, async=%s, content_len=%d, num_turns=%d",
-                             self._bank_id, self._session_id, self._retain_async, len(content), len(self._session_turns))
+                logger.debug("Hindsight retain: bank=%s, doc=%s, async=%s, content_len=%d, num_turns=%d, tags=%s",
+                             self._bank_id, self._document_id, self._retain_async,
+                             len(content), len(self._session_turns), item.get("tags"))
                 _run_sync(client.aretain_batch(
                     bank_id=self._bank_id,
                     items=[item],
-                    document_id=self._session_id,
+                    document_id=self._document_id,
                     retain_async=self._retain_async,
                 ))
                 logger.debug("Hindsight retain succeeded")
