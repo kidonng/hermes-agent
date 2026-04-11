@@ -9,6 +9,7 @@ therefore never cleared:
 import sys
 import types
 from pathlib import Path
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -119,3 +120,56 @@ class TestResetSessionState:
         agent.reset_session_state()
 
         assert agent._user_turn_count == 0
+
+
+class TestMemorySessionSwitchHelpers:
+    def test_notify_memory_session_switch_updates_manager(self):
+        agent = _make_minimal_agent()
+        agent.session_id = "old-session"
+        agent._parent_session_id = None
+        agent._memory_manager = MagicMock()
+
+        agent._notify_memory_session_switch(
+            "new-session",
+            parent_session_id="old-session",
+        )
+
+        assert agent.session_id == "new-session"
+        assert agent._parent_session_id == "old-session"
+        agent._memory_manager.on_session_switch.assert_called_once_with(
+            "new-session",
+            parent_session_id="old-session",
+        )
+
+    def test_prefetch_external_memory_passes_session_id(self):
+        agent = _make_minimal_agent()
+        agent.session_id = "sess-prefetch"
+        agent._memory_sync_recall = False
+        agent._memory_manager = MagicMock()
+        agent._memory_manager.prefetch_all.return_value = "memory context"
+
+        result = agent._prefetch_external_memory("what changed?")
+
+        assert result == "memory context"
+        agent._memory_manager.prefetch_all.assert_called_once_with(
+            "what changed?",
+            session_id="sess-prefetch",
+        )
+
+    def test_sync_external_memory_turn_passes_session_id(self):
+        agent = _make_minimal_agent()
+        agent.session_id = "sess-sync"
+        agent._memory_sync_recall = False
+        agent._memory_manager = MagicMock()
+
+        agent._sync_external_memory_turn("user prompt", "assistant reply")
+
+        agent._memory_manager.sync_all.assert_called_once_with(
+            "user prompt",
+            "assistant reply",
+            session_id="sess-sync",
+        )
+        agent._memory_manager.queue_prefetch_all.assert_called_once_with(
+            "user prompt",
+            session_id="sess-sync",
+        )

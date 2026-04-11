@@ -21,9 +21,13 @@ class FakeMemoryProvider(MemoryProvider):
         self._tools = tools or []
         self.initialized = False
         self.synced_turns = []
+        self.synced_session_ids = []
         self.prefetch_queries = []
+        self.prefetch_session_ids = []
         self.queued_prefetches = []
+        self.queued_prefetch_session_ids = []
         self.turn_starts = []
+        self.session_switches = []
         self.session_end_called = False
         self.pre_compress_called = False
         self.memory_writes = []
@@ -47,13 +51,16 @@ class FakeMemoryProvider(MemoryProvider):
 
     def prefetch(self, query, *, session_id=""):
         self.prefetch_queries.append(query)
+        self.prefetch_session_ids.append(session_id)
         return self._prefetch_result
 
     def queue_prefetch(self, query, *, session_id=""):
         self.queued_prefetches.append(query)
+        self.queued_prefetch_session_ids.append(session_id)
 
     def sync_turn(self, user_content, assistant_content, *, session_id=""):
         self.synced_turns.append((user_content, assistant_content))
+        self.synced_session_ids.append(session_id)
 
     def get_tool_schemas(self):
         return self._tools
@@ -66,6 +73,9 @@ class FakeMemoryProvider(MemoryProvider):
 
     def on_turn_start(self, turn_number, message):
         self.turn_starts.append((turn_number, message))
+
+    def on_session_switch(self, new_session_id, **kwargs):
+        self.session_switches.append((new_session_id, kwargs))
 
     def on_session_end(self, messages):
         self.session_end_called = True
@@ -195,6 +205,16 @@ class TestMemoryManager:
         assert p1.prefetch_queries == ["what do you know?"]
         assert p2.prefetch_queries == ["what do you know?"]
 
+    def test_prefetch_passes_session_id(self):
+        mgr = MemoryManager()
+        p = FakeMemoryProvider("external")
+        p._prefetch_result = "Memory"
+        mgr.add_provider(p)
+
+        result = mgr.prefetch_all("what do you know?", session_id="sess-123")
+        assert result == "Memory"
+        assert p.prefetch_session_ids == ["sess-123"]
+
     def test_prefetch_skips_empty(self):
         mgr = MemoryManager()
         p1 = FakeMemoryProvider("builtin")
@@ -218,6 +238,25 @@ class TestMemoryManager:
         assert p1.queued_prefetches == ["next turn"]
         assert p2.queued_prefetches == ["next turn"]
 
+    def test_queue_prefetch_passes_session_id(self):
+        mgr = MemoryManager()
+        p = FakeMemoryProvider("external")
+        mgr.add_provider(p)
+
+        mgr.queue_prefetch_all("next turn", session_id="sess-456")
+        assert p.queued_prefetch_session_ids == ["sess-456"]
+
+    def test_recall_sync_passes_session_id(self):
+        mgr = MemoryManager()
+        p = FakeMemoryProvider("external")
+        p._prefetch_result = "Fresh memory"
+        mgr.add_provider(p)
+
+        result = mgr.recall_sync_all("current query", session_id="sess-789")
+        assert result == "Fresh memory"
+        assert p.queued_prefetch_session_ids == ["sess-789"]
+        assert p.prefetch_session_ids == ["sess-789"]
+
     def test_sync_all(self):
         mgr = MemoryManager()
         p1 = FakeMemoryProvider("builtin")
@@ -228,6 +267,14 @@ class TestMemoryManager:
         mgr.sync_all("user msg", "assistant msg")
         assert p1.synced_turns == [("user msg", "assistant msg")]
         assert p2.synced_turns == [("user msg", "assistant msg")]
+
+    def test_sync_passes_session_id(self):
+        mgr = MemoryManager()
+        p = FakeMemoryProvider("external")
+        mgr.add_provider(p)
+
+        mgr.sync_all("user msg", "assistant msg", session_id="sess-abc")
+        assert p.synced_session_ids == ["sess-abc"]
 
     def test_sync_failure_doesnt_block_others(self):
         """If one provider's sync fails, others still run."""
@@ -304,6 +351,16 @@ class TestMemoryManager:
         mgr.add_provider(p)
         mgr.on_turn_start(3, "hello")
         assert p.turn_starts == [(3, "hello")]
+
+    def test_on_session_switch(self):
+        mgr = MemoryManager()
+        p = FakeMemoryProvider("p")
+        mgr.add_provider(p)
+
+        mgr.on_session_switch("new-session", parent_session_id="old-session")
+        assert p.session_switches == [
+            ("new-session", {"parent_session_id": "old-session"})
+        ]
 
     def test_on_session_end(self):
         mgr = MemoryManager()

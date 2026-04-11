@@ -308,6 +308,8 @@ class HindsightMemoryProvider(MemoryProvider):
         self._session_id = ""
         self._parent_session_id = ""
         self._document_id = ""
+        self._static_bank_id = "hermes"
+        self._prefetch_generation = 0
 
         # Tags
         self._tags: list[str] | None = None
@@ -599,16 +601,75 @@ class HindsightMemoryProvider(MemoryProvider):
                 self._client = Hindsight(**kwargs)
         return self._client
 
+    def _build_document_id(self, session_id: str) -> str:
+        start_ts = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+        return f"{session_id}-{start_ts}" if session_id else start_ts
+
+    def _resolve_current_bank_id(self) -> str:
+        return _resolve_bank_id_template(
+            self._bank_id_template,
+            fallback=self._static_bank_id,
+            profile=self._agent_identity,
+            workspace=self._agent_workspace,
+            platform=self._platform,
+            user=self._user_id,
+            session=self._session_id,
+        )
+
+    def _switch_session_tracking(
+        self,
+        session_id: str,
+        *,
+        parent_session_id: str | None = None,
+        reason: str = "session switch",
+    ) -> None:
+        new_session_id = str(session_id or "").strip()
+        if not new_session_id:
+            return
+
+        if new_session_id == self._session_id:
+            if parent_session_id is not None:
+                self._parent_session_id = str(parent_session_id or "").strip()
+            return
+
+        old_session_id = self._session_id
+        old_document_id = self._document_id
+        self._session_id = new_session_id
+        self._parent_session_id = str(parent_session_id or "").strip() if parent_session_id is not None else ""
+        self._document_id = self._build_document_id(self._session_id)
+        self._turn_counter = 0
+        self._turn_index = 0
+        self._session_turns = []
+        self._bank_id = self._resolve_current_bank_id()
+        self._prefetch_generation += 1
+        with self._prefetch_lock:
+            self._prefetch_result = ""
+        self._prefetch_thread = None
+        logger.info(
+            "Hindsight session switch (%s): %s -> %s, parent=%s, doc=%s -> %s, bank=%s",
+            reason,
+            old_session_id or "none",
+            self._session_id,
+            self._parent_session_id or "none",
+            old_document_id or "none",
+            self._document_id,
+            self._bank_id,
+        )
+
+    def on_session_switch(self, new_session_id: str, **kwargs) -> None:
+        self._switch_session_tracking(
+            new_session_id,
+            parent_session_id=kwargs.get("parent_session_id"),
+            reason="memory manager hook",
+        )
+
     def initialize(self, session_id: str, **kwargs) -> None:
         self._session_id = str(session_id or "").strip()
         self._parent_session_id = str(kwargs.get("parent_session_id") or "").strip()
 
         # Scope document_id to the current process lifecycle so resuming the
         # same session does not overwrite previously retained content.
-        start_ts = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
-        self._document_id = (
-            f"{self._session_id}-{start_ts}" if self._session_id else start_ts
-        )
+        self._document_id = self._build_document_id(self._session_id)
 
         # Check client version and auto-upgrade if needed
         try:
@@ -647,7 +708,12 @@ class HindsightMemoryProvider(MemoryProvider):
         self._agent_identity = str(kwargs.get("agent_identity") or "").strip()
         self._agent_workspace = str(kwargs.get("agent_workspace") or "").strip()
         self._turn_index = 0
+        self._turn_counter = 0
         self._session_turns = []
+        self._prefetch_generation += 1
+        with self._prefetch_lock:
+            self._prefetch_result = ""
+        self._prefetch_thread = None
         self._mode = self._config.get("mode", "cloud")
         # "local" is a legacy alias for "local_embedded"
         if self._mode == "local":
@@ -658,17 +724,9 @@ class HindsightMemoryProvider(MemoryProvider):
         self._llm_base_url = self._config.get("llm_base_url", "")
 
         banks = self._config.get("banks", {}).get("hermes", {})
-        static_bank_id = self._config.get("bank_id") or banks.get("bankId", "hermes")
+        self._static_bank_id = self._config.get("bank_id") or banks.get("bankId", "hermes")
         self._bank_id_template = self._config.get("bank_id_template", "") or ""
-        self._bank_id = _resolve_bank_id_template(
-            self._bank_id_template,
-            fallback=static_bank_id,
-            profile=self._agent_identity,
-            workspace=self._agent_workspace,
-            platform=self._platform,
-            user=self._user_id,
-            session=self._session_id,
-        )
+        self._bank_id = self._resolve_current_bank_id()
         budget = self._config.get("recall_budget") or self._config.get("budget") or banks.get("budget", "mid")
         self._budget = budget if budget in _VALID_BUDGETS else "mid"
 
@@ -829,6 +887,8 @@ class HindsightMemoryProvider(MemoryProvider):
         )
 
     def prefetch(self, query: str, *, session_id: str = "") -> str:
+        if session_id:
+            self._switch_session_tracking(session_id, reason="prefetch")
         if self._prefetch_thread and self._prefetch_thread.is_alive():
             logger.debug("Prefetch: waiting for background thread to complete")
             self._prefetch_thread.join(timeout=3.0)
@@ -847,6 +907,8 @@ class HindsightMemoryProvider(MemoryProvider):
         return f"{header}\n\n{result}"
 
     def queue_prefetch(self, query: str, *, session_id: str = "") -> None:
+        if session_id:
+            self._switch_session_tracking(session_id, reason="queue_prefetch")
         if self._memory_mode == "tools":
             logger.debug("Prefetch: skipped (tools-only mode)")
             return
@@ -856,6 +918,8 @@ class HindsightMemoryProvider(MemoryProvider):
         # Truncate query to max chars
         if self._recall_max_input_chars and len(query) > self._recall_max_input_chars:
             query = query[:self._recall_max_input_chars]
+
+        generation = self._prefetch_generation
 
         def _run():
             try:
@@ -880,7 +944,7 @@ class HindsightMemoryProvider(MemoryProvider):
                     num_results = len(resp.results) if resp.results else 0
                     logger.debug("Prefetch: recall returned %d results", num_results)
                     text = "\n".join(f"- {r.text}" for r in resp.results if r.text) if resp.results else ""
-                if text:
+                if text and generation == self._prefetch_generation:
                     with self._prefetch_lock:
                         self._prefetch_result = text
             except Exception as e:
@@ -975,7 +1039,7 @@ class HindsightMemoryProvider(MemoryProvider):
             return
 
         if session_id:
-            self._session_id = str(session_id).strip()
+            self._switch_session_tracking(session_id, reason="sync_turn")
 
         turn = json.dumps(self._build_turn_messages(user_content, assistant_content))
         self._session_turns.append(turn)

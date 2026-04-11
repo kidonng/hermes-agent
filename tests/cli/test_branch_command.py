@@ -158,6 +158,10 @@ class TestBranchCommandCLI:
         # Agent should have been updated
         assert agent.session_id == cli_instance.session_id
         assert agent.reset_session_state.called
+        agent._notify_memory_session_switch.assert_called_once_with(
+            cli_instance.session_id,
+            parent_session_id="20260403_120000_abc123",
+        )
         assert agent._last_flushed_db_idx == 4  # len(conversation_history)
 
     def test_branch_sets_resumed_flag(self, cli_instance, session_db):

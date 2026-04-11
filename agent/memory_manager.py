@@ -290,6 +290,17 @@ class MemoryManager:
                     provider.name, e,
                 )
 
+    def on_session_switch(self, new_session_id: str, **kwargs) -> None:
+        """Notify all providers that the active session changed mid-process."""
+        for provider in self._providers:
+            try:
+                provider.on_session_switch(new_session_id, **kwargs)
+            except Exception as e:
+                logger.debug(
+                    "Memory provider '%s' on_session_switch failed: %s",
+                    provider.name, e,
+                )
+
     def on_session_end(self, messages: List[Dict[str, Any]]) -> None:
         """Notify all providers of session end."""
         for provider in self._providers:

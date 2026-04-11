@@ -649,6 +649,44 @@ class TestSyncTurn:
         assert "session:child-session" in item["tags"]
         assert "parent:parent-session" in item["tags"]
 
+    def test_sync_turn_session_switch_resets_accumulated_state(self, provider):
+        provider.sync_turn("old user", "old assistant")
+        if provider._sync_thread:
+            provider._sync_thread.join(timeout=5.0)
+
+        old_document_id = provider._document_id
+        provider._client.aretain_batch.reset_mock()
+
+        provider.sync_turn("new user", "new assistant", session_id="switched-session")
+        if provider._sync_thread:
+            provider._sync_thread.join(timeout=5.0)
+
+        call_kwargs = provider._client.aretain_batch.call_args.kwargs
+        assert call_kwargs["document_id"] != old_document_id
+        assert call_kwargs["document_id"] == provider._document_id
+        assert call_kwargs["document_id"].startswith("switched-session-")
+        item = call_kwargs["items"][0]
+        assert "session:switched-session" in item["tags"]
+        assert "session:test-session" not in item["tags"]
+        content = json.loads(item["content"])
+        assert len(content) == 1
+        assert content[0][0]["content"] == "new user"
+        assert content[0][1]["content"] == "new assistant"
+
+    def test_on_session_switch_recomputes_session_bank_id(self, provider_with_config):
+        p = provider_with_config(bank_id="fallback-bank", bank_id_template="hermes-{session}")
+        assert p._bank_id == "hermes-test-session"
+
+        p.on_session_switch("next-session", parent_session_id="test-session")
+
+        assert p._session_id == "next-session"
+        assert p._parent_session_id == "test-session"
+        assert p._bank_id == "hermes-next-session"
+        assert p._document_id.startswith("next-session-")
+        assert p._session_turns == []
+        assert p._turn_counter == 0
+        assert p._turn_index == 0
+
     def test_sync_turn_error_does_not_raise(self, provider):
         provider._client.aretain_batch.side_effect = RuntimeError("network error")
         provider.sync_turn("hello", "hi")

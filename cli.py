@@ -3870,6 +3870,13 @@ class HermesCLI:
         if self.agent:
             self.agent.session_id = self.session_id
             self.agent.session_start = self.session_start
+            if hasattr(self.agent, "_notify_memory_session_switch"):
+                self.agent._notify_memory_session_switch(
+                    self.session_id,
+                    parent_session_id="",
+                )
+            elif hasattr(self.agent, "_parent_session_id"):
+                self.agent._parent_session_id = None
             self.agent.reset_session_state()
             if hasattr(self.agent, "_last_flushed_db_idx"):
                 self.agent._last_flushed_db_idx = 0
@@ -3916,10 +3923,25 @@ class HermesCLI:
             _cprint("  Session database not available.")
             return
 
-        # Resolve title or ID
-        from hermes_cli.main import _resolve_session_by_name_or_id
-        resolved = _resolve_session_by_name_or_id(target)
-        target_id = resolved or target
+        # Resolve against the active session DB first so alternate DB paths
+        # and test instances behave the same as the live CLI process.
+        target_id = target
+        try:
+            session_meta = self._session_db.get_session(target)
+        except Exception:
+            session_meta = None
+        if session_meta:
+            target_id = session_meta["id"]
+        else:
+            try:
+                resolved = self._session_db.resolve_session_by_title(target)
+            except Exception:
+                resolved = None
+            if not resolved:
+                from hermes_cli.main import _resolve_session_by_name_or_id
+
+                resolved = _resolve_session_by_name_or_id(target)
+            target_id = resolved or target
 
         session_meta = self._session_db.get_session(target_id)
         if not session_meta:
@@ -3956,6 +3978,13 @@ class HermesCLI:
         # Sync the agent if already initialised
         if self.agent:
             self.agent.session_id = target_id
+            if hasattr(self.agent, "_notify_memory_session_switch"):
+                self.agent._notify_memory_session_switch(
+                    target_id,
+                    parent_session_id="",
+                )
+            elif hasattr(self.agent, "_parent_session_id"):
+                self.agent._parent_session_id = None
             self.agent.reset_session_state()
             if hasattr(self.agent, "_last_flushed_db_idx"):
                 self.agent._last_flushed_db_idx = len(self.conversation_history)
@@ -4070,6 +4099,13 @@ class HermesCLI:
         if self.agent:
             self.agent.session_id = new_session_id
             self.agent.session_start = now
+            if hasattr(self.agent, "_notify_memory_session_switch"):
+                self.agent._notify_memory_session_switch(
+                    new_session_id,
+                    parent_session_id=parent_session_id,
+                )
+            elif hasattr(self.agent, "_parent_session_id"):
+                self.agent._parent_session_id = parent_session_id
             self.agent.reset_session_state()
             if hasattr(self.agent, "_last_flushed_db_idx"):
                 self.agent._last_flushed_db_idx = len(self.conversation_history)

@@ -1505,6 +1505,64 @@ class AIAgent:
         # Context engine reset (works for both built-in compressor and plugins)
         if hasattr(self, "context_compressor") and self.context_compressor:
             self.context_compressor.on_session_reset()
+
+    def _notify_memory_session_switch(
+        self,
+        new_session_id: str,
+        *,
+        parent_session_id: str | None = None,
+    ) -> None:
+        """Notify external memory providers that the active session changed."""
+        self.session_id = new_session_id
+        if parent_session_id is not None:
+            self._parent_session_id = parent_session_id or None
+        if not self._memory_manager:
+            return
+        switch_kwargs = {}
+        if parent_session_id is not None:
+            switch_kwargs["parent_session_id"] = parent_session_id
+        try:
+            self._memory_manager.on_session_switch(new_session_id, **switch_kwargs)
+        except Exception as e:
+            logger.warning("Memory provider session switch notification failed: %s", e)
+
+    def _prefetch_external_memory(self, query: str) -> str:
+        """Fetch memory context for the current session before the tool loop."""
+        if not self._memory_manager:
+            return ""
+        session_id = self.session_id or ""
+        safe_query = query if isinstance(query, str) else ""
+        try:
+            if self._memory_sync_recall:
+                return self._memory_manager.recall_sync_all(
+                    safe_query,
+                    session_id=session_id,
+                ) or ""
+            return self._memory_manager.prefetch_all(
+                safe_query,
+                session_id=session_id,
+            ) or ""
+        except Exception:
+            return ""
+
+    def _sync_external_memory_turn(self, user_message: str, assistant_message: str) -> None:
+        """Persist the completed turn and queue the next recall for this session."""
+        if not self._memory_manager or not assistant_message or not user_message:
+            return
+        session_id = self.session_id or ""
+        try:
+            self._memory_manager.sync_all(
+                user_message,
+                assistant_message,
+                session_id=session_id,
+            )
+            if not self._memory_sync_recall:
+                self._memory_manager.queue_prefetch_all(
+                    user_message,
+                    session_id=session_id,
+                )
+        except Exception:
+            pass
     
     def switch_model(self, new_model, new_provider, api_key='', base_url='', api_mode=''):
         """Switch the model/provider in-place for a live agent.
@@ -6436,6 +6494,10 @@ class AIAgent:
                     model=self.model,
                     parent_session_id=old_session_id,
                 )
+                self._notify_memory_session_switch(
+                    self.session_id,
+                    parent_session_id=old_session_id,
+                )
                 # Auto-number the title for the continuation session
                 if old_title:
                     try:
@@ -7695,16 +7757,8 @@ class AIAgent:
         # prefetch_all() on each tool call (10 tool calls = 10x latency + cost).
         # Use original_user_message (clean input) — user_message may contain
         # injected skill content that bloats / breaks provider queries.
-        _ext_prefetch_cache = ""
-        if self._memory_manager:
-            try:
-                _query = original_user_message if isinstance(original_user_message, str) else ""
-                if self._memory_sync_recall:
-                    _ext_prefetch_cache = self._memory_manager.recall_sync_all(_query) or ""
-                else:
-                    _ext_prefetch_cache = self._memory_manager.prefetch_all(_query) or ""
-            except Exception:
-                pass
+        _query = original_user_message if isinstance(original_user_message, str) else ""
+        _ext_prefetch_cache = self._prefetch_external_memory(_query)
 
         while api_call_count < self.max_iterations and self.iteration_budget.remaining > 0:
             # Reset per-turn checkpoint dedup so each iteration can take one snapshot
@@ -9998,13 +10052,7 @@ class AIAgent:
         # External memory provider: sync the completed turn + queue next prefetch.
         # Use original_user_message (clean input) — user_message may contain
         # injected skill content that bloats / breaks provider queries.
-        if self._memory_manager and final_response and original_user_message:
-            try:
-                self._memory_manager.sync_all(original_user_message, final_response)
-                if not self._memory_sync_recall:
-                    self._memory_manager.queue_prefetch_all(original_user_message)
-            except Exception:
-                pass
+        self._sync_external_memory_turn(original_user_message, final_response)
 
         # Background memory/skill review — runs AFTER the response is delivered
         # so it never competes with the user's task for model attention.

@@ -35,6 +35,7 @@ class _FakeAgent:
         )
         self.flush_memories = MagicMock()
         self._invalidate_system_prompt = MagicMock()
+        self._notify_memory_session_switch = MagicMock()
 
         # Token counters (non-zero to verify reset)
         self.session_total_tokens = 1000
@@ -156,6 +157,10 @@ def test_new_command_creates_real_fresh_session_and_resets_agent_state(tmp_path)
     assert cli.agent._todo_store.read() == []
     assert cli.session_start > old_session_start
     assert cli.agent.session_start == cli.session_start
+    cli.agent._notify_memory_session_switch.assert_called_once_with(
+        cli.session_id,
+        parent_session_id="",
+    )
     cli.agent.flush_memories.assert_called_once_with([{"role": "user", "content": "hello"}])
     cli.agent._invalidate_system_prompt.assert_called_once()
 
@@ -218,5 +223,25 @@ def test_new_session_resets_token_counters(tmp_path):
     assert comp.last_prompt_tokens == 0
     assert comp.last_completion_tokens == 0
     assert comp.last_total_tokens == 0
+
+
+def test_resume_notifies_agent_memory_session_switch(tmp_path):
+    cli = _prepare_cli_with_active_session(tmp_path)
+    target_session_id = "20260405_120000_def456"
+
+    cli._session_db.create_session(
+        session_id=target_session_id,
+        source="cli",
+        model=cli.model,
+    )
+    cli._session_db.set_session_title(target_session_id, "Old Work")
+
+    cli._handle_resume_command("/resume Old Work")
+
+    cli.agent._notify_memory_session_switch.assert_called_once_with(
+        target_session_id,
+        parent_session_id="",
+    )
+    comp = cli.agent.context_compressor
     assert comp.compression_count == 0
     assert comp._context_probed is False

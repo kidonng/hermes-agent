@@ -24,6 +24,7 @@ Lifecycle (called by MemoryManager, wired in run_agent.py):
 
 Optional hooks (override to opt in):
   on_turn_start(turn, message, **kwargs) — per-turn tick with runtime context
+  on_session_switch(new_session_id, **kwargs) — live session switch notification
   on_session_end(messages)               — end-of-session extraction
   on_pre_compress(messages) -> str       — extract before context compression
   on_memory_write(action, target, content) — mirror built-in memory writes
@@ -164,6 +165,18 @@ class MemoryProvider(ABC):
 
         kwargs may include: remaining_tokens, model, platform, tool_count.
         Providers use what they need; extras are ignored.
+        """
+
+    def on_session_switch(self, new_session_id: str, **kwargs) -> None:
+        """Called when the active session changes without restarting the agent.
+
+        Triggered by flows like /new, /resume, /branch, and context-compression
+        session splits. Providers should reset any per-session in-memory state
+        (buffers, counters, cached document IDs, etc.).
+
+        kwargs may include:
+          - parent_session_id (str): parent lineage when the new session is a fork
+          or continuation.
         """
 
     def on_session_end(self, messages: List[Dict[str, Any]]) -> None:
