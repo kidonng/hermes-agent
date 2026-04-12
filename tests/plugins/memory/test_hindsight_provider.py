@@ -6,13 +6,16 @@ turn counting, tags), and schema completeness.
 """
 
 import json
+import os
 import re
+import sys
 import threading
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+import plugins.memory.hindsight as hindsight_module
 from plugins.memory.hindsight import (
     HindsightMemoryProvider,
     RECALL_SCHEMA,
@@ -40,6 +43,19 @@ def _clean_env(monkeypatch):
         "HINDSIGHT_RETAIN_USER_PREFIX", "HINDSIGHT_RETAIN_ASSISTANT_PREFIX",
     ):
         monkeypatch.delenv(key, raising=False)
+
+
+@pytest.fixture(autouse=True)
+def _reset_embedded_runtime_state():
+    hindsight_module._embedded_profile_locks.clear()
+    hindsight_module._embedded_shared_clients.clear()
+    hindsight_module._embedded_client_signatures.clear()
+    hindsight_module._embedded_warmup_threads.clear()
+    yield
+    hindsight_module._embedded_profile_locks.clear()
+    hindsight_module._embedded_shared_clients.clear()
+    hindsight_module._embedded_client_signatures.clear()
+    hindsight_module._embedded_warmup_threads.clear()
 
 
 def _make_mock_client():
@@ -926,57 +942,310 @@ class TestAvailability:
 
 
 class TestDaemonHealthCheck:
-    """Regression: _get_client must restart daemon after idle timeout (#7149)."""
+    """Regression: embedded daemon restarts must be profile-coordinated."""
 
-    def test_daemon_restarted_when_not_running(self, provider):
-        """If manager.is_running() returns False, _ensure_started is called."""
-        mock_client = _make_mock_client()
-        mock_manager = MagicMock()
-        mock_manager.is_running.return_value = False
-        mock_client._manager = mock_manager
-        mock_client._ensure_started = MagicMock()
+    def _make_local_provider(self, tmp_path, monkeypatch, **overrides):
+        config = {
+            "mode": "local_embedded",
+            "bank_id": "test-bank",
+            "llm_provider": "openai_compatible",
+            "llmApiKey": "test-llm-key",
+            "llm_model": "gpt-test",
+        }
+        config.update(overrides)
+        config_path = tmp_path / "hindsight" / "config.json"
+        config_path.parent.mkdir(parents=True, exist_ok=True)
+        config_path.write_text(json.dumps(config))
 
-        provider._client = mock_client
-        provider._mode = "local_embedded"
+        monkeypatch.setattr("plugins.memory.hindsight.get_hermes_home", lambda: tmp_path)
+        monkeypatch.setattr(
+            HindsightMemoryProvider,
+            "_schedule_embedded_daemon_warmup",
+            lambda self: None,
+        )
+        monkeypatch.setattr(
+            HindsightMemoryProvider,
+            "_write_embedded_profile_env",
+            lambda self, profile, client_kwargs: None,
+        )
 
-        result = provider._get_client()
-        mock_client._ensure_started.assert_called_once()
-        assert result is mock_client
+        provider = HindsightMemoryProvider()
+        provider.initialize(session_id="test-session", hermes_home=str(tmp_path), platform="cli")
+        return provider
 
-    def test_no_restart_when_running(self, provider):
-        """If daemon is running, _ensure_started is NOT called."""
-        mock_client = _make_mock_client()
-        mock_manager = MagicMock()
-        mock_manager.is_running.return_value = True
-        mock_client._manager = mock_manager
-        mock_client._ensure_started = MagicMock()
+    def test_daemon_restarted_when_not_running(self, tmp_path, monkeypatch):
+        class FakeEmbeddedClient:
+            instances = []
 
-        provider._client = mock_client
-        provider._mode = "local_embedded"
+            def __init__(self, **kwargs):
+                self.kwargs = kwargs
+                self._manager = MagicMock()
+                self._manager.is_running.return_value = False
+                self._manager.stop = MagicMock()
+                self._ensure_started = MagicMock()
+                self.close = MagicMock()
+                type(self).instances.append(self)
 
-        result = provider._get_client()
-        mock_client._ensure_started.assert_not_called()
-        assert result is mock_client
+        fake_hindsight = ModuleType("hindsight")
+        fake_hindsight.HindsightEmbedded = FakeEmbeddedClient
 
-    def test_client_cleared_on_restart_failure(self, provider):
-        """If _ensure_started raises, client is set to None."""
-        mock_client = _make_mock_client()
-        mock_manager = MagicMock()
-        mock_manager.is_running.return_value = False
-        mock_client._manager = mock_manager
-        mock_client._ensure_started = MagicMock(side_effect=RuntimeError("daemon failed"))
+        with patch.dict(sys.modules, {"hindsight": fake_hindsight}):
+            provider = self._make_local_provider(tmp_path, monkeypatch)
+            client = provider._get_client()
 
-        provider._client = mock_client
-        provider._mode = "local_embedded"
+        assert len(FakeEmbeddedClient.instances) == 1
+        client._ensure_started.assert_called_once()
+        assert client.kwargs["llm_provider"] == "openai"
 
-        # The health check should clear _client to None on failure.
-        # The subsequent re-creation attempt will fail because
-        # hindsight is not installed in the test env, so catch that.
-        try:
+    def test_get_client_sets_embedded_startup_timeout(self, tmp_path, monkeypatch):
+        import hindsight_embed.daemon_embed_manager as dem
+
+        class FakeEmbeddedClient:
+            def __init__(self, **kwargs):
+                self.kwargs = kwargs
+                self._manager = MagicMock()
+                self._manager.is_running.return_value = True
+                self._manager.stop = MagicMock()
+                self._ensure_started = MagicMock()
+                self.close = MagicMock()
+
+        monkeypatch.setenv("HINDSIGHT_EMBED_DAEMON_STARTUP_TIMEOUT", "480")
+        monkeypatch.setattr(dem, "DAEMON_STARTUP_TIMEOUT", 180)
+
+        fake_hindsight = ModuleType("hindsight")
+        fake_hindsight.HindsightEmbedded = FakeEmbeddedClient
+
+        with patch.dict(sys.modules, {"hindsight": fake_hindsight}):
+            provider = self._make_local_provider(tmp_path, monkeypatch)
             provider._get_client()
-        except (ModuleNotFoundError, ImportError):
-            pass  # Expected — hindsight package not installed
-        assert provider._client is None or provider._client is not mock_client
+
+        assert dem.DAEMON_STARTUP_TIMEOUT == 480
+
+    def test_build_embedded_daemon_env_defaults_startup_optimizations(self, tmp_path, monkeypatch):
+        provider = self._make_local_provider(tmp_path, monkeypatch)
+
+        env_values = provider._build_embedded_daemon_env(
+            provider._build_embedded_client_kwargs("hermes")
+        )
+
+        assert env_values["HINDSIGHT_API_WORKERS"] == "1"
+        assert env_values["HINDSIGHT_API_SKIP_LLM_VERIFICATION"] == "true"
+        assert env_values["HINDSIGHT_API_LAZY_RERANKER"] == "true"
+        if sys.platform == "darwin":
+            assert env_values["HINDSIGHT_API_EMBEDDINGS_LOCAL_FORCE_CPU"] == "true"
+            assert env_values["HINDSIGHT_API_RERANKER_LOCAL_FORCE_CPU"] == "true"
+
+    def test_build_embedded_daemon_env_respects_explicit_overrides(self, tmp_path, monkeypatch):
+        provider = self._make_local_provider(
+            tmp_path,
+            monkeypatch,
+            workers=3,
+            skip_llm_verification=False,
+            lazy_reranker=False,
+            embeddings_local_force_cpu=False,
+            reranker_local_force_cpu=False,
+        )
+
+        env_values = provider._build_embedded_daemon_env(
+            provider._build_embedded_client_kwargs("hermes")
+        )
+
+        assert env_values["HINDSIGHT_API_WORKERS"] == "3"
+        assert env_values["HINDSIGHT_API_SKIP_LLM_VERIFICATION"] == "false"
+        assert env_values["HINDSIGHT_API_LAZY_RERANKER"] == "false"
+        if sys.platform == "darwin":
+            assert env_values["HINDSIGHT_API_EMBEDDINGS_LOCAL_FORCE_CPU"] == "false"
+            assert env_values["HINDSIGHT_API_RERANKER_LOCAL_FORCE_CPU"] == "false"
+
+    def test_startup_applies_embedded_daemon_env_overrides(self, tmp_path, monkeypatch):
+        observed = {}
+
+        class FakeEmbeddedClient:
+            instances = []
+
+            def __init__(self, **kwargs):
+                self.kwargs = kwargs
+                self._manager = MagicMock()
+                self._manager.is_running.return_value = False
+                self._manager.stop = MagicMock()
+
+                def _capture_env():
+                    observed["workers"] = os.environ.get("HINDSIGHT_API_WORKERS")
+                    observed["skip"] = os.environ.get("HINDSIGHT_API_SKIP_LLM_VERIFICATION")
+                    observed["lazy"] = os.environ.get("HINDSIGHT_API_LAZY_RERANKER")
+                    observed["embeddings_cpu"] = os.environ.get("HINDSIGHT_API_EMBEDDINGS_LOCAL_FORCE_CPU")
+                    observed["reranker_cpu"] = os.environ.get("HINDSIGHT_API_RERANKER_LOCAL_FORCE_CPU")
+
+                self._ensure_started = MagicMock(side_effect=_capture_env)
+                self.close = MagicMock()
+                type(self).instances.append(self)
+
+        monkeypatch.setenv("HINDSIGHT_API_SKIP_LLM_VERIFICATION", "outside")
+        monkeypatch.delenv("HINDSIGHT_API_LAZY_RERANKER", raising=False)
+        monkeypatch.delenv("HINDSIGHT_API_WORKERS", raising=False)
+        if sys.platform == "darwin":
+            monkeypatch.delenv("HINDSIGHT_API_EMBEDDINGS_LOCAL_FORCE_CPU", raising=False)
+            monkeypatch.delenv("HINDSIGHT_API_RERANKER_LOCAL_FORCE_CPU", raising=False)
+
+        fake_hindsight = ModuleType("hindsight")
+        fake_hindsight.HindsightEmbedded = FakeEmbeddedClient
+
+        with patch.dict(sys.modules, {"hindsight": fake_hindsight}):
+            provider = self._make_local_provider(
+                tmp_path,
+                monkeypatch,
+                skip_llm_verification=False,
+            )
+            provider._get_client()
+
+        assert observed["workers"] == "1"
+        assert observed["skip"] == "false"
+        assert observed["lazy"] == "true"
+        if sys.platform == "darwin":
+            assert observed["embeddings_cpu"] == "true"
+            assert observed["reranker_cpu"] == "true"
+        assert os.environ["HINDSIGHT_API_SKIP_LLM_VERIFICATION"] == "outside"
+        assert "HINDSIGHT_API_LAZY_RERANKER" not in os.environ
+        assert "HINDSIGHT_API_WORKERS" not in os.environ
+
+    def test_restart_rearms_cached_embedded_client_after_idle_timeout(self, tmp_path, monkeypatch):
+        observed = {}
+
+        class FakeEmbeddedClient:
+            instances = []
+
+            def __init__(self, **kwargs):
+                self.kwargs = kwargs
+                self._manager = MagicMock()
+                self._manager.is_running.return_value = False
+                self._manager.stop = MagicMock()
+                self._started = True
+                self._closed = False
+                self._client = MagicMock()
+                stale_inner = self._client
+
+                def _restart():
+                    observed["started_before_restart"] = self._started
+                    observed["client_before_restart"] = self._client
+                    self._client = MagicMock()
+                    self._started = True
+
+                self._ensure_started = MagicMock(side_effect=_restart)
+                self.close = MagicMock()
+                self._stale_inner = stale_inner
+                type(self).instances.append(self)
+
+        fake_hindsight = ModuleType("hindsight")
+        fake_hindsight.HindsightEmbedded = FakeEmbeddedClient
+
+        with patch.dict(sys.modules, {"hindsight": fake_hindsight}):
+            provider = self._make_local_provider(tmp_path, monkeypatch)
+            client = provider._get_client()
+
+        assert len(FakeEmbeddedClient.instances) == 1
+        client._stale_inner.close.assert_called_once()
+        assert observed["started_before_restart"] is False
+        assert observed["client_before_restart"] is None
+        client._ensure_started.assert_called_once()
+        assert provider._client is client
+
+    def test_shared_client_reused_across_provider_instances(self, tmp_path, monkeypatch):
+        class FakeEmbeddedClient:
+            instances = []
+
+            def __init__(self, **kwargs):
+                self.kwargs = kwargs
+                self._manager = MagicMock()
+                self._manager.is_running = MagicMock(side_effect=[False, True])
+                self._manager.stop = MagicMock()
+                self._ensure_started = MagicMock()
+                self.close = MagicMock()
+                type(self).instances.append(self)
+
+        fake_hindsight = ModuleType("hindsight")
+        fake_hindsight.HindsightEmbedded = FakeEmbeddedClient
+
+        with patch.dict(sys.modules, {"hindsight": fake_hindsight}):
+            provider_one = self._make_local_provider(tmp_path, monkeypatch)
+            provider_two = self._make_local_provider(tmp_path, monkeypatch)
+
+            client_one = provider_one._get_client()
+            client_two = provider_two._get_client()
+
+        assert client_one is client_two
+        assert len(FakeEmbeddedClient.instances) == 1
+        client_one._ensure_started.assert_called_once()
+
+    def test_startup_retries_after_stale_postgres_cleanup(self, tmp_path, monkeypatch):
+        class FakeEmbeddedClient:
+            instances = []
+
+            def __init__(self, **kwargs):
+                self.kwargs = kwargs
+                self._manager = MagicMock()
+                self._manager.is_running.return_value = False
+                self._manager.stop = MagicMock()
+                self._ensure_started = MagicMock(
+                    side_effect=[RuntimeError("Instance already running (pid: 123)"), None]
+                )
+                self.close = MagicMock()
+                type(self).instances.append(self)
+
+        fake_hindsight = ModuleType("hindsight")
+        fake_hindsight.HindsightEmbedded = FakeEmbeddedClient
+
+        with patch.dict(sys.modules, {"hindsight": fake_hindsight}):
+            provider = self._make_local_provider(tmp_path, monkeypatch)
+            stale_cleanup = MagicMock(return_value=True)
+            monkeypatch.setattr(provider, "_stale_embedded_postgres_pid", lambda profile: 123)
+            monkeypatch.setattr(provider, "_stop_stale_embedded_postgres", stale_cleanup)
+
+            client = provider._get_client()
+
+        assert client._manager.stop.call_count == 2
+        stale_cleanup.assert_called_once_with("hermes")
+        assert client._ensure_started.call_count == 2
+        assert provider._client is client
+
+    def test_startup_cleans_stale_postgres_before_waiting(self, tmp_path, monkeypatch):
+        class FakeEmbeddedClient:
+            instances = []
+
+            def __init__(self, **kwargs):
+                self.kwargs = kwargs
+                self._manager = MagicMock()
+                self._manager.is_running.return_value = False
+                self._manager.stop = MagicMock()
+                self._ensure_started = MagicMock()
+                self.close = MagicMock()
+                type(self).instances.append(self)
+
+        fake_hindsight = ModuleType("hindsight")
+        fake_hindsight.HindsightEmbedded = FakeEmbeddedClient
+
+        with patch.dict(sys.modules, {"hindsight": fake_hindsight}):
+            provider = self._make_local_provider(tmp_path, monkeypatch)
+            stale_cleanup = MagicMock(return_value=True)
+            monkeypatch.setattr(provider, "_stale_embedded_postgres_pid", lambda profile: 123)
+            monkeypatch.setattr(provider, "_stop_stale_embedded_postgres", stale_cleanup)
+
+            client = provider._get_client()
+
+        client._manager.stop.assert_called_once_with("hermes")
+        stale_cleanup.assert_called_once_with("hermes")
+        client._ensure_started.assert_called_once()
+        assert provider._client is client
+
+    def test_shutdown_does_not_close_shared_local_client(self, provider):
+        provider._mode = "local_embedded"
+        provider._client = MagicMock()
+        provider._client.close = MagicMock()
+        client = provider._client
+
+        provider.shutdown()
+
+        client.close.assert_not_called()
+        assert provider._client is None
 
     def test_no_health_check_for_cloud_mode(self, provider):
         """Health check only runs for local_embedded, not cloud mode."""

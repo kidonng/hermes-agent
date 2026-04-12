@@ -26,7 +26,10 @@ import asyncio
 import json
 import logging
 import os
+import re
+import sys
 import threading
+import time
 
 from datetime import datetime, timezone
 from typing import Any, Dict, List
@@ -40,6 +43,7 @@ logger = logging.getLogger(__name__)
 _DEFAULT_API_URL = "https://api.hindsight.vectorize.io"
 _DEFAULT_LOCAL_URL = "http://localhost:8888"
 _MIN_CLIENT_VERSION = "0.4.22"
+_DEFAULT_EMBEDDED_STARTUP_TIMEOUT = 600
 _VALID_BUDGETS = {"low", "mid", "high"}
 _PROVIDER_DEFAULT_MODELS = {
     "openai": "gpt-4o-mini",
@@ -62,6 +66,12 @@ _PROVIDER_DEFAULT_MODELS = {
 _loop: asyncio.AbstractEventLoop | None = None
 _loop_thread: threading.Thread | None = None
 _loop_lock = threading.Lock()
+_embedded_runtime_lock = threading.Lock()
+_embedded_env_lock = threading.Lock()
+_embedded_profile_locks: dict[str, threading.RLock] = {}
+_embedded_shared_clients: dict[str, Any] = {}
+_embedded_client_signatures: dict[str, tuple[str, ...]] = {}
+_embedded_warmup_threads: dict[str, threading.Thread] = {}
 
 
 def _get_loop() -> asyncio.AbstractEventLoop:
@@ -86,6 +96,16 @@ def _run_sync(coro, timeout: float = 120.0):
     loop = _get_loop()
     future = asyncio.run_coroutine_threadsafe(coro, loop)
     return future.result(timeout=timeout)
+
+
+def _get_embedded_profile_lock(profile: str) -> threading.RLock:
+    """Return the process-wide lock guarding one embedded Hindsight profile."""
+    with _embedded_runtime_lock:
+        lock = _embedded_profile_locks.get(profile)
+        if lock is None:
+            lock = threading.RLock()
+            _embedded_profile_locks[profile] = lock
+        return lock
 
 
 # ---------------------------------------------------------------------------
@@ -368,6 +388,355 @@ class HindsightMemoryProvider(MemoryProvider):
         existing.update(values)
         config_path.write_text(json.dumps(existing, indent=2))
 
+    def _get_embedded_profile(self) -> str:
+        profile = str((self._config or {}).get("profile") or "hermes").strip()
+        return profile or "hermes"
+
+    def _resolve_embedded_startup_timeout(self) -> int:
+        for raw_value in (
+            (self._config or {}).get("embedded_startup_timeout"),
+            (self._config or {}).get("daemon_startup_timeout"),
+            os.environ.get("HINDSIGHT_EMBED_DAEMON_STARTUP_TIMEOUT"),
+            os.environ.get("HERMES_HINDSIGHT_EMBED_STARTUP_TIMEOUT"),
+        ):
+            if raw_value in (None, ""):
+                continue
+            try:
+                return max(60, int(str(raw_value).strip()))
+            except (TypeError, ValueError):
+                logger.warning(
+                    "Invalid Hindsight embedded startup timeout %r; using default %d seconds",
+                    raw_value,
+                    _DEFAULT_EMBEDDED_STARTUP_TIMEOUT,
+                )
+                break
+        return _DEFAULT_EMBEDDED_STARTUP_TIMEOUT
+
+    def _resolve_embedded_env_override(
+        self,
+        *,
+        config_keys: List[str],
+        env_key: str,
+        default: str | None = None,
+    ) -> str | None:
+        config = self._config or {}
+        for key in config_keys:
+            if key in config and config[key] is not None:
+                value = config[key]
+                if isinstance(value, bool):
+                    return "true" if value else "false"
+                return str(value)
+
+        env_value = os.environ.get(env_key)
+        if env_value is not None and str(env_value).strip() != "":
+            return str(env_value)
+
+        return default
+
+    def _build_embedded_daemon_env(self, client_kwargs: Dict[str, Any]) -> Dict[str, str]:
+        env_values = {
+            "HINDSIGHT_API_LLM_PROVIDER": str(client_kwargs.get("llm_provider") or ""),
+            "HINDSIGHT_API_LLM_API_KEY": str(client_kwargs.get("llm_api_key") or ""),
+            "HINDSIGHT_API_LLM_MODEL": str(client_kwargs.get("llm_model") or ""),
+            "HINDSIGHT_API_LOG_LEVEL": "info",
+            "HINDSIGHT_API_WORKERS": self._resolve_embedded_env_override(
+                config_keys=["workers"],
+                env_key="HINDSIGHT_API_WORKERS",
+                default="1",
+            )
+            or "1",
+            "HINDSIGHT_API_SKIP_LLM_VERIFICATION": self._resolve_embedded_env_override(
+                config_keys=["skip_llm_verification"],
+                env_key="HINDSIGHT_API_SKIP_LLM_VERIFICATION",
+                default="true",
+            )
+            or "true",
+            "HINDSIGHT_API_LAZY_RERANKER": self._resolve_embedded_env_override(
+                config_keys=["lazy_reranker"],
+                env_key="HINDSIGHT_API_LAZY_RERANKER",
+                default="true",
+            )
+            or "true",
+        }
+
+        base_url = str(client_kwargs.get("llm_base_url") or "")
+        if base_url:
+            env_values["HINDSIGHT_API_LLM_BASE_URL"] = base_url
+
+        if sys.platform == "darwin":
+            embeddings_force_cpu = self._resolve_embedded_env_override(
+                config_keys=["embeddings_local_force_cpu"],
+                env_key="HINDSIGHT_API_EMBEDDINGS_LOCAL_FORCE_CPU",
+                default="true",
+            )
+            reranker_force_cpu = self._resolve_embedded_env_override(
+                config_keys=["reranker_local_force_cpu"],
+                env_key="HINDSIGHT_API_RERANKER_LOCAL_FORCE_CPU",
+                default="true",
+            )
+            if embeddings_force_cpu is not None:
+                env_values["HINDSIGHT_API_EMBEDDINGS_LOCAL_FORCE_CPU"] = embeddings_force_cpu
+            if reranker_force_cpu is not None:
+                env_values["HINDSIGHT_API_RERANKER_LOCAL_FORCE_CPU"] = reranker_force_cpu
+
+        return env_values
+
+    def _call_with_embedded_env_overrides(
+        self,
+        env_values: Dict[str, str],
+        callback,
+    ):
+        if not env_values:
+            return callback()
+
+        with _embedded_env_lock:
+            previous_values = {key: os.environ.get(key) for key in env_values}
+            try:
+                for key, value in env_values.items():
+                    os.environ[key] = str(value)
+                return callback()
+            finally:
+                for key, previous in previous_values.items():
+                    if previous is None:
+                        os.environ.pop(key, None)
+                    else:
+                        os.environ[key] = previous
+
+    def _reset_embedded_client_for_restart(self, profile: str, client: Any) -> None:
+        if not getattr(client, "_started", False):
+            return
+
+        inner_client = getattr(client, "_client", None)
+        if inner_client is not None and hasattr(inner_client, "close"):
+            try:
+                inner_client.close()
+            except Exception:
+                logger.debug(
+                    "Failed closing stale embedded Hindsight API client for profile %s",
+                    profile,
+                    exc_info=True,
+                )
+
+        client._client = None
+        client._started = False
+
+    def _configure_embedded_manager(self) -> None:
+        import hindsight_embed.daemon_embed_manager as dem
+
+        startup_timeout = self._resolve_embedded_startup_timeout()
+        if getattr(dem, "DAEMON_STARTUP_TIMEOUT", None) != startup_timeout:
+            dem.DAEMON_STARTUP_TIMEOUT = startup_timeout
+
+    def _build_embedded_client_kwargs(self, profile: str) -> Dict[str, Any]:
+        llm_provider = self._config.get("llm_provider", "")
+        if llm_provider in ("openai_compatible", "openrouter"):
+            llm_provider = "openai"
+        kwargs: Dict[str, Any] = {
+            "profile": profile,
+            "llm_provider": llm_provider,
+            "llm_api_key": self._config.get("llmApiKey")
+            or self._config.get("llm_api_key")
+            or os.environ.get("HINDSIGHT_LLM_API_KEY", ""),
+            "llm_model": self._config.get("llm_model", ""),
+        }
+        if self._llm_base_url:
+            kwargs["llm_base_url"] = self._llm_base_url
+        return kwargs
+
+    def _build_embedded_client_signature(
+        self,
+        profile: str,
+        client_kwargs: Dict[str, Any],
+    ) -> tuple[str, ...]:
+        return (
+            profile,
+            str(client_kwargs.get("llm_provider") or ""),
+            str(client_kwargs.get("llm_api_key") or ""),
+            str(client_kwargs.get("llm_model") or ""),
+            str(client_kwargs.get("llm_base_url") or ""),
+        )
+
+    def _write_embedded_profile_env(self, profile: str, client_kwargs: Dict[str, Any]) -> None:
+        from pathlib import Path
+
+        profile_env = Path.home() / ".hindsight" / "profiles" / f"{profile}.env"
+        env_values = self._build_embedded_daemon_env(client_kwargs)
+        env_lines = [f"{key}={value}" for key, value in env_values.items()]
+        rendered = "\n".join(env_lines) + "\n"
+
+        profile_env.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            current = profile_env.read_text(encoding="utf-8")
+        except Exception:
+            current = None
+        if current != rendered:
+            profile_env.write_text(rendered, encoding="utf-8")
+
+    def _clear_embedded_client_cache(self, profile: str, client: Any | None = None) -> None:
+        with _embedded_runtime_lock:
+            cached = _embedded_shared_clients.get(profile)
+            if client is None or cached is client:
+                _embedded_shared_clients.pop(profile, None)
+                _embedded_client_signatures.pop(profile, None)
+
+    def _stale_embedded_postgres_pid(self, profile: str) -> int | None:
+        from pathlib import Path
+
+        safe_profile = re.sub(r"[^a-zA-Z0-9_-]", "-", profile or "default")
+        pid_file = (
+            Path.home()
+            / ".pg0"
+            / "instances"
+            / f"hindsight-embed-{safe_profile}"
+            / "data"
+            / "postmaster.pid"
+        )
+        if not pid_file.exists():
+            return None
+        try:
+            pid = int(pid_file.read_text(encoding="utf-8").splitlines()[0].strip())
+        except Exception:
+            return None
+        try:
+            os.kill(pid, 0)
+        except OSError:
+            return None
+        return pid
+
+    def _stop_stale_embedded_postgres(self, profile: str) -> bool:
+        import signal
+
+        pid = self._stale_embedded_postgres_pid(profile)
+        if pid is None:
+            return False
+        logger.warning(
+            "Stopping stale embedded PostgreSQL for Hindsight profile '%s' (pid %d)",
+            profile,
+            pid,
+        )
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            return True
+        for _ in range(50):
+            time.sleep(0.1)
+            try:
+                os.kill(pid, 0)
+            except OSError:
+                return True
+        logger.warning(
+            "Timed out waiting for stale embedded PostgreSQL for profile '%s' to exit",
+            profile,
+        )
+        return False
+
+    def _ensure_embedded_daemon_locked(
+        self,
+        profile: str,
+        client: Any,
+        *,
+        startup_label: str,
+        startup_env: Dict[str, str],
+    ) -> Any:
+        manager = getattr(client, "_manager", None)
+        try:
+            is_running = bool(manager and hasattr(manager, "is_running") and manager.is_running(profile))
+        except Exception:
+            is_running = False
+        if is_running:
+            return client
+
+        stale_pg_cleaned = False
+        stale_pg_pid = self._stale_embedded_postgres_pid(profile)
+        if stale_pg_pid is not None:
+            logger.warning(
+                "Hindsight API is down but embedded PostgreSQL is still running for profile '%s' (pid %d); cleaning it up before restart",
+                profile,
+                stale_pg_pid,
+            )
+            if manager is not None and hasattr(manager, "stop"):
+                try:
+                    manager.stop(profile)
+                except Exception:
+                    pass
+            stale_pg_cleaned = self._stop_stale_embedded_postgres(profile)
+
+        if startup_label == "existing":
+            logger.info("Hindsight daemon stopped or unavailable, restarting...")
+        else:
+            logger.info("Starting Hindsight daemon for profile '%s'...", profile)
+
+        self._reset_embedded_client_for_restart(profile, client)
+
+        try:
+            self._call_with_embedded_env_overrides(startup_env, client._ensure_started)
+            logger.info("Hindsight daemon started successfully")
+            return client
+        except Exception as first_error:
+            recovered = False
+            if manager is not None and hasattr(manager, "stop"):
+                try:
+                    manager.stop(profile)
+                except Exception:
+                    pass
+
+            if stale_pg_cleaned:
+                self._reset_embedded_client_for_restart(profile, client)
+                self._call_with_embedded_env_overrides(startup_env, client._ensure_started)
+                logger.info(
+                    "Hindsight daemon started successfully after stale embedded PostgreSQL cleanup"
+                )
+                return client
+
+            if self._stale_embedded_postgres_pid(profile) is not None:
+                logger.warning(
+                    "Hindsight daemon start failed for profile '%s'; stale embedded PostgreSQL detected, cleaning up before retry",
+                    profile,
+                )
+                recovered = self._stop_stale_embedded_postgres(profile)
+            if recovered:
+                self._reset_embedded_client_for_restart(profile, client)
+                self._call_with_embedded_env_overrides(startup_env, client._ensure_started)
+                logger.info(
+                    "Hindsight daemon started successfully after stale embedded PostgreSQL cleanup"
+                )
+                return client
+            raise first_error
+
+    def _schedule_embedded_daemon_warmup(self) -> None:
+        profile = self._get_embedded_profile()
+        log_dir = get_hermes_home() / "logs"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        log_path = log_dir / "hindsight-embed.log"
+
+        def _warm() -> None:
+            import traceback
+
+            try:
+                import hindsight_embed.daemon_embed_manager as dem
+                from rich.console import Console
+
+                dem.console = Console(file=open(log_path, "a"), force_terminal=False)
+                self._get_client()
+                with open(log_path, "a", encoding="utf-8") as f:
+                    f.write("\n=== Daemon ready ===\n")
+            except Exception as e:
+                with open(log_path, "a", encoding="utf-8") as f:
+                    f.write(f"\n=== Daemon warmup failed: {e} ===\n")
+                    traceback.print_exc(file=f)
+
+        with _embedded_runtime_lock:
+            existing = _embedded_warmup_threads.get(profile)
+            if existing is not None and existing.is_alive():
+                return
+            thread = threading.Thread(
+                target=_warm,
+                daemon=True,
+                name=f"hindsight-daemon-start-{profile}",
+            )
+            _embedded_warmup_threads[profile] = thread
+        thread.start()
+
     def post_setup(self, hermes_home: str, config: dict) -> None:
         """Custom setup wizard — installs only the deps needed for the selected mode."""
         import getpass
@@ -556,49 +925,69 @@ class HindsightMemoryProvider(MemoryProvider):
         For local_embedded mode, verifies the daemon is still alive and
         restarts it if the idle timeout shut it down.
         """
-        # Health check: if we have a cached local_embedded client, verify
-        # the daemon is still running.  The daemon auto-stops after 5 min
-        # of inactivity; without this check, subsequent operations fail
-        # with "Cannot connect to host 127.0.0.1:8888".
-        if self._client is not None and self._mode == "local_embedded":
+        if self._mode == "local_embedded":
+            from hindsight import HindsightEmbedded
+            self._configure_embedded_manager()
+
+            HindsightEmbedded.__del__ = lambda self: None
+            profile = self._get_embedded_profile()
+            profile_lock = _get_embedded_profile_lock(profile)
+            client_kwargs = self._build_embedded_client_kwargs(profile)
+            startup_env = self._build_embedded_daemon_env(client_kwargs)
+            signature = self._build_embedded_client_signature(profile, client_kwargs)
+
             try:
-                manager = getattr(self._client, "_manager", None)
-                profile = self._config.get("profile", "hermes")
-                if manager and hasattr(manager, "is_running") and not manager.is_running(profile):
-                    logger.info("Hindsight daemon stopped (idle timeout), restarting...")
-                    self._client._ensure_started()
-                    logger.info("Hindsight daemon restarted successfully")
+                with profile_lock:
+                    cached = _embedded_shared_clients.get(profile)
+                    cached_signature = _embedded_client_signatures.get(profile)
+                    use_cached = cached is not None and cached_signature == signature
+
+                    if use_cached:
+                        client = cached
+                    else:
+                        if cached is not None:
+                            try:
+                                cached.close()
+                            except RuntimeError:
+                                pass
+                            except Exception:
+                                logger.debug(
+                                    "Failed closing stale shared Hindsight client for profile %s",
+                                    profile,
+                                    exc_info=True,
+                                )
+                        self._write_embedded_profile_env(profile, client_kwargs)
+                        logger.debug(
+                            "Creating HindsightEmbedded client (profile=%s, provider=%s)",
+                            profile,
+                            client_kwargs.get("llm_provider", ""),
+                        )
+                        client = HindsightEmbedded(**client_kwargs)
+                        _embedded_shared_clients[profile] = client
+                        _embedded_client_signatures[profile] = signature
+
+                    self._client = self._ensure_embedded_daemon_locked(
+                        profile,
+                        client,
+                        startup_label="existing" if use_cached else "new",
+                        startup_env=startup_env,
+                    )
+                return self._client
             except Exception as e:
-                logger.warning("Failed to restart hindsight daemon: %s", e)
-                # Clear client so it gets re-created on next call
+                logger.warning("Failed to initialize/restart hindsight daemon: %s", e)
+                self._clear_embedded_client_cache(profile)
                 self._client = None
+                raise
 
         if self._client is None:
-            if self._mode == "local_embedded":
-                from hindsight import HindsightEmbedded
-                HindsightEmbedded.__del__ = lambda self: None
-                llm_provider = self._config.get("llm_provider", "")
-                if llm_provider in ("openai_compatible", "openrouter"):
-                    llm_provider = "openai"
-                logger.debug("Creating HindsightEmbedded client (profile=%s, provider=%s)",
-                             self._config.get("profile", "hermes"), llm_provider)
-                kwargs = dict(
-                    profile=self._config.get("profile", "hermes"),
-                    llm_provider=llm_provider,
-                    llm_api_key=self._config.get("llmApiKey") or self._config.get("llm_api_key") or os.environ.get("HINDSIGHT_LLM_API_KEY", ""),
-                    llm_model=self._config.get("llm_model", ""),
-                )
-                if self._llm_base_url:
-                    kwargs["llm_base_url"] = self._llm_base_url
-                self._client = HindsightEmbedded(**kwargs)
-            else:
-                from hindsight_client import Hindsight
-                kwargs = {"base_url": self._api_url, "timeout": 30.0}
-                if self._api_key:
-                    kwargs["api_key"] = self._api_key
-                logger.debug("Creating Hindsight cloud client (url=%s, has_key=%s)",
-                             self._api_url, bool(self._api_key))
-                self._client = Hindsight(**kwargs)
+            from hindsight_client import Hindsight
+
+            kwargs = {"base_url": self._api_url, "timeout": 30.0}
+            if self._api_key:
+                kwargs["api_key"] = self._api_key
+            logger.debug("Creating Hindsight cloud client (url=%s, has_key=%s)",
+                         self._api_url, bool(self._api_key))
+            self._client = Hindsight(**kwargs)
         return self._client
 
     def _build_document_id(self, session_id: str) -> str:
@@ -789,80 +1178,8 @@ class HindsightMemoryProvider(MemoryProvider):
                      self._retain_async, self._retain_context, self._recall_max_tokens, self._recall_max_input_chars,
                      self._tags, self._recall_tags)
 
-        # For local mode, start the embedded daemon in the background so it
-        # doesn't block the chat. Redirect stdout/stderr to a log file to
-        # prevent rich startup output from spamming the terminal.
         if self._mode == "local_embedded":
-            def _start_daemon():
-                import traceback
-                log_dir = get_hermes_home() / "logs"
-                log_dir.mkdir(parents=True, exist_ok=True)
-                log_path = log_dir / "hindsight-embed.log"
-                try:
-                    # Redirect the daemon manager's Rich console to our log file
-                    # instead of stderr. This avoids global fd redirects that
-                    # would capture output from other threads.
-                    import hindsight_embed.daemon_embed_manager as dem
-                    from rich.console import Console
-                    dem.console = Console(file=open(log_path, "a"), force_terminal=False)
-
-                    client = self._get_client()
-                    profile = self._config.get("profile", "hermes")
-
-                    # Update the profile .env to match our current config so
-                    # the daemon always starts with the right settings.
-                    # If the config changed and the daemon is running, stop it.
-                    from pathlib import Path as _Path
-                    profile_env = _Path.home() / ".hindsight" / "profiles" / f"{profile}.env"
-                    current_key = self._config.get("llm_api_key") or os.environ.get("HINDSIGHT_LLM_API_KEY", "")
-                    current_provider = self._config.get("llm_provider", "")
-                    current_model = self._config.get("llm_model", "")
-                    current_base_url = self._config.get("llm_base_url") or os.environ.get("HINDSIGHT_API_LLM_BASE_URL", "")
-                    # Map openai_compatible/openrouter → openai for the daemon (OpenAI wire format)
-                    daemon_provider = "openai" if current_provider in ("openai_compatible", "openrouter") else current_provider
-
-                    # Read saved profile config
-                    saved = {}
-                    if profile_env.exists():
-                        for line in profile_env.read_text().splitlines():
-                            if "=" in line and not line.startswith("#"):
-                                k, v = line.split("=", 1)
-                                saved[k.strip()] = v.strip()
-
-                    config_changed = (
-                        saved.get("HINDSIGHT_API_LLM_PROVIDER") != daemon_provider or
-                        saved.get("HINDSIGHT_API_LLM_MODEL") != current_model or
-                        saved.get("HINDSIGHT_API_LLM_API_KEY") != current_key or
-                        saved.get("HINDSIGHT_API_LLM_BASE_URL", "") != current_base_url
-                    )
-
-                    if config_changed:
-                        # Write updated profile .env
-                        profile_env.parent.mkdir(parents=True, exist_ok=True)
-                        env_lines = (
-                            f"HINDSIGHT_API_LLM_PROVIDER={daemon_provider}\n"
-                            f"HINDSIGHT_API_LLM_API_KEY={current_key}\n"
-                            f"HINDSIGHT_API_LLM_MODEL={current_model}\n"
-                            f"HINDSIGHT_API_LOG_LEVEL=info\n"
-                        )
-                        if current_base_url:
-                            env_lines += f"HINDSIGHT_API_LLM_BASE_URL={current_base_url}\n"
-                        profile_env.write_text(env_lines)
-                        if client._manager.is_running(profile):
-                            with open(log_path, "a") as f:
-                                f.write("\n=== Config changed, restarting daemon ===\n")
-                            client._manager.stop(profile)
-
-                    client._ensure_started()
-                    with open(log_path, "a") as f:
-                        f.write("\n=== Daemon started successfully ===\n")
-                except Exception as e:
-                    with open(log_path, "a") as f:
-                        f.write(f"\n=== Daemon startup failed: {e} ===\n")
-                        traceback.print_exc(file=f)
-
-            t = threading.Thread(target=_start_daemon, daemon=True, name="hindsight-daemon-start")
-            t.start()
+            self._schedule_embedded_daemon_warmup()
 
     def system_prompt_block(self) -> str:
         if self._memory_mode == "context":
@@ -1182,13 +1499,10 @@ class HindsightMemoryProvider(MemoryProvider):
         if self._client is not None:
             try:
                 if self._mode == "local_embedded":
-                    # Use the public close() API. The RuntimeError from
-                    # aiohttp's "attached to a different loop" is expected
-                    # and harmless — the daemon keeps running independently.
-                    try:
-                        self._client.close()
-                    except RuntimeError:
-                        pass
+                    # Embedded clients are shared per profile within the Hermes
+                    # process. Do not close the shared client from an arbitrary
+                    # provider instance during shutdown.
+                    pass
                 else:
                     _run_sync(self._client.aclose())
             except Exception:

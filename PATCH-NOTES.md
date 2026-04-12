@@ -97,11 +97,40 @@ decisions and conflict hotspots that matter when reconciling future upstream cha
     - `cli.py`
     - `plugins/memory/hindsight/__init__.py`
 
+### Hindsight Embedded Lifecycle Follow-Up
+
+- Branch commits:
+  - Pending in this branch: embedded/local Hindsight lifecycle fixes after PR #7435
+- Effective behavior:
+  - Embedded startup is now coordinated per profile inside the Hermes process instead of
+    letting multiple provider instances race daemon creation.
+  - Hermes writes the embedded profile `.env`, applies startup env overrides from the
+    parent process, and forces the configured daemon startup timeout before creating or
+    restarting the embedded client.
+  - Shared embedded clients are reused per profile, stale embedded PostgreSQL instances
+    are cleaned up before retry, and provider shutdown no longer closes a shared client
+    from an arbitrary instance.
+  - After daemon idle-timeout shutdown, Hermes now re-arms the cached `HindsightEmbedded`
+    object by clearing stale `_started` / `_client` state before calling `_ensure_started()`.
+    This fixes the false-positive "restarted successfully" path where the daemon stayed down.
+- Important merge note:
+  - PR #7435's restart-on-idle-timeout behavior was not sufficient on its own for the
+    current branch. The shared embedded-client path needed additional local lifecycle
+    coordination so post-idle restarts and startup retries are real, not just log messages.
+  - Preserve the parent-process env propagation path. The upstream embedded manager still
+    reads a narrow set of profile/env inputs during daemon launch, so dropping the local
+    env/setup glue can silently regress startup behavior.
+- Merge risk:
+  - Any future upstream change touching embedded client caching, warmup, daemon shutdown,
+    or profile env handling in `plugins/memory/hindsight/__init__.py` needs a careful
+    re-check of startup, idle-timeout restart, and stale-Postgres recovery behavior.
+
 ## Likely Conflict Hotspots
 
 - `plugins/memory/hindsight/__init__.py`
   - This file now combines metadata enrichment, session lineage tags, per-process
-    `document_id`, `bank_id_template`, daemon restart logic, and live session-switch reset logic.
+    `document_id`, `bank_id_template`, daemon restart logic, embedded lifecycle
+    coordination, and live session-switch reset logic.
   - Future upstream merges that touch Hindsight init/prefetch/sync are the highest-risk area.
 
 - `run_agent.py`
@@ -134,7 +163,8 @@ When merging new changes from `main`, verify the following before dropping any b
    session/user/platform context.
 5. Gateway context threading still comes from `gateway/session_context.py` and not
    an older global-environment approach.
-6. The idle-timeout daemon restart logic still exists in the Hindsight client path.
+6. The embedded Hindsight lifecycle path still preserves startup env propagation,
+   stale-Postgres cleanup, shared-client coordination, and idle-timeout restart re-arming.
 7. Re-run at least this focused test slice:
    - `tests/agent/test_memory_provider.py`
    - `tests/run_agent/test_session_reset_fix.py`
