@@ -71,6 +71,25 @@ decisions and conflict hotspots that matter when reconciling future upstream cha
   - If upstream changes Hindsight client creation or health checks, preserve the
     restart-on-idle-timeout path in `_get_client()`.
 
+## Upstream Main Alignment
+
+### Upstream commit `cac61781`
+
+- Commit: `cac6178104f9dc9c3327454fc0af022f19752dd4`
+  (`fix(gateway): propagate user identity through process watcher pipeline`)
+- Current branch status:
+  - The branch now already carries the upstream watcher user-identity propagation for
+    `notify_on_complete` / `check_interval` flows and the non-internal `user_id is None`
+    drop guard in `gateway/run.py`.
+  - `gateway/session_context.py` and `GatewayRunner._set_session_env()` were normalized
+    to keep the upstream `thread_id -> user_id -> user_name` ordering while preserving
+    this branch's extra `chat_type` field. This was done specifically to reduce the risk
+    of future auto-merges double-inserting the user context definitions.
+- Merge risk:
+  - If upstream touches `gateway/session_context.py`, `gateway/run.py`,
+    `tools/terminal_tool.py`, or `tools/process_registry.py` again, preserve both the
+    watcher user-identity threading and the normalized helper ordering.
+
 ## Local Follow-Up Fix
 
 ### Live Session Switch Fix (issue #6672)
